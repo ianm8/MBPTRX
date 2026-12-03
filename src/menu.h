@@ -33,7 +33,7 @@
 */
 
 // FM: one more menu (FM Squelch), and Mode now has 11 options
-#define NUM_MENU_ITEMS 21U
+#define NUM_MENU_ITEMS 22U
 #define NUM_MENU_OPTIONS 11U
 
 enum menu_top_t
@@ -45,6 +45,7 @@ enum menu_top_t
   MENU_NOTCH,
   MENU_SQUELCH,
   MENU_CW_SPEED,
+  MENU_CW_FILTER,
   MENU_CW_DECODE,
   MENU_SIDETONE,
   MENU_CW_KEYER,
@@ -101,6 +102,10 @@ enum option_value_t
   OPTION_CW_SPEED_20,
   OPTION_CW_SPEED_25,
   OPTION_CW_SPEED_30,
+  OPTION_CWBW_500,
+  OPTION_CWBW_250,
+  OPTION_CWBW_100,
+  OPTION_CWBW_50,
   OPTION_DECODE_ADAPTIVE,
   OPTION_DECODE_SCHMITT,
   OPTION_CWDECODE_OFF,
@@ -116,6 +121,8 @@ enum option_value_t
   OPTION_IAMBIC_B,
   OPTION_SPECTRUM_WIND,
   OPTION_SPECTRUM_GRASS,
+  OPTION_SPECTRUM_FIXED,
+  OPTION_SPECTRUM_CENTRE,
   OPTION_SPEC_SETLEVEL,
   OPTION_SPEC_ADJLEVEL,
   OPTION_JNR_OFF,
@@ -347,15 +354,15 @@ menu_options[NUM_MENU_ITEMS] =
   {
     MENU_SPECTRUM_TYPE,
     "Spectrum",
-    5U,
+    7U,
     {
       {OPTION_SPECTRUM_WIND,"Wind"},
       {OPTION_SPECTRUM_GRASS,"Grass"},
+      {OPTION_SPECTRUM_FIXED,"Fixed"},
+      {OPTION_SPECTRUM_CENTRE,"Centre"},
       {OPTION_SPEC_SETLEVEL,"Set Level"},
       {OPTION_SPEC_ADJLEVEL,"Adj Level"},
       {OPTION_EXIT,"Exit"},
-      {OPTION_NONE,"None"},
-      {OPTION_NONE,"None"},
       {OPTION_NONE,"None"},
       {OPTION_NONE,"None"},
       {OPTION_NONE,"None"},
@@ -392,6 +399,24 @@ menu_options[NUM_MENU_ITEMS] =
       {OPTION_MIC_PROC5,"Level 5"},
       {OPTION_MIC_PROC_OFF,"Off"},
       {OPTION_EXIT,"Exit"},
+      {OPTION_NONE,"None"},
+      {OPTION_NONE,"None"},
+      {OPTION_NONE,"None"},
+      {OPTION_NONE,"None"}
+    }
+  },
+  {
+    MENU_CW_FILTER,
+    "CW Filter",
+    5U,
+    {
+      {OPTION_CWBW_500,"500 Hz"},
+      {OPTION_CWBW_250,"250 Hz"},
+      {OPTION_CWBW_100,"100 Hz"},
+      {OPTION_CWBW_50,"50 Hz"},
+      {OPTION_EXIT,"Exit"},
+      {OPTION_NONE,"None"},
+      {OPTION_NONE,"None"},
       {OPTION_NONE,"None"},
       {OPTION_NONE,"None"},
       {OPTION_NONE,"None"},

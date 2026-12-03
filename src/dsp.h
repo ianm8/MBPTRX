@@ -13,6 +13,350 @@
 // make this negative: it sets both the LO direction and the rotation.
 #define IF_SHIFT ((int32_t)(SAMPLERATE_IN / 4u))
 
+// ---------------------------------------------------------------------------
+// Fine tuning for the fixed spectrum
+//
+// The receive LO stays on the spectrum centre and this oscillator moves a
+// signal offset_hz from the centre to zero. offset_hz is written by core 0
+// (set_frequency), tune() runs on core 1 for every sample. With offset_hz 0
+// (Centre) it does nothing.
+//
+// The oscillator is a unit vector turned by a fixed angle every sample:
+// osc_i and osc_q are cos and sin of the phase, moved on with the angle
+// addition identities, so there is no table and no phase accumulator.
+// ---------------------------------------------------------------------------
+namespace NCO
+{
+  volatile static int32_t offset_hz = 0; // written by core 0
+  static int32_t active_hz = 0;
+  static float osc_i = 1.0f;             // oscillator vector
+  static float osc_q = 0.0f;
+  static float step_c = 1.0f;            // cos and sin of the phase step
+  static float step_s = 0.0f;
+
+  static void __not_in_flash_func(tune)(int32_t &i, int32_t &q)
+  {
+    static constexpr float OUT_MAX = 2147483520.0f; // largest float below 2^31
+    const int32_t hz = offset_hz;
+    if (hz != active_hz)
+    {
+      // only when the tuning changes
+      // a signal above the centre is at a negative frequency here
+      // (RF above the LO), so rotate by +hz to bring it to zero
+      active_hz = hz;
+      const float w = 2.0f * 3.14159265f * (float)hz / (float)SAMPLERATE;
+      step_c = cosf(w);
+      step_s = sinf(w);
+    }
+    if (hz == 0)
+    {
+      // Centre, nothing to do
+      return;
+    }
+
+    // advance the oscillator one step
+    const float ni = osc_i * step_c - osc_q * step_s;
+    const float nq = osc_i * step_s + osc_q * step_c;
+
+    // hold the amplitude at one
+    const float g = 1.5f - 0.5f * (ni * ni + nq * nq);
+    osc_i = ni * g;
+    osc_q = nq * g;
+
+    // rotate the sample
+    const float si = (float)i;
+    const float sq = (float)q;
+    float ri = si * osc_i - sq * osc_q;
+    float rq = si * osc_q + sq * osc_i;
+
+    // a rotated component can reach 1.41 x full scale
+    if (ri > OUT_MAX)
+    {
+      ri = OUT_MAX;
+    }
+    if (ri < -OUT_MAX)
+    {
+      ri = -OUT_MAX;
+    }
+    if (rq > OUT_MAX)
+    {
+      rq = OUT_MAX;
+    }
+    if (rq < -OUT_MAX)
+    {
+      rq = -OUT_MAX;
+    }
+    i = (int32_t)ri;
+    q = (int32_t)rq;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// CW receive filter
+//
+// The wanted CW signal is at -tone in the I/Q from the front end (CWL
+// arrives with I and Q swapped, so it is at -tone too). The I/Q is:
+//   1. moved by +tone so the CW signal is at zero
+//   2. decimated by 8 to 3906.25 Hz
+//   3. low-pass filtered (the bandwidth filter)
+//   4. interpolated back to 31.25 kHz
+//   5. moved back up to the tone, the real part is the audio
+// A narrow filter at 3906 Hz takes far fewer taps than at 31.25 kHz, the
+// filter is always centred on the CW tone and, being complex, it also does
+// the image rejection.
+//
+// The bandwidth filters are soft-shouldered: a sinc (flat top) smoothed by a
+// Gaussian, truncated at 4 sigma. Bandwidths are at -6 dB. The step response
+// overshoots by about 1%, so they do not ring. Skirts are about as steep as
+// the old 600-800 Hz filter (-60 dB at 2.5 x the -6 dB bandwidth).
+//
+// All taps are computed by init() at start up.
+// ---------------------------------------------------------------------------
+namespace CWF
+{
+  static constexpr uint32_t DECIMATE = 8u;
+  static constexpr float FS2 = (float)SAMPLERATE / (float)DECIMATE; // 3906.25 Hz
+  static constexpr float PI_F = 3.14159265f;
+
+  // decimation and interpolation filter (31.25 kHz)
+  static constexpr uint32_t DEC_TAPS = 71u;
+  static constexpr uint32_t DEC_PAIRS = 36u;   // fir_sym layout, centre halved
+  static constexpr uint32_t DEC_PHASE = 9u;    // taps per interpolation phase (72 / 8)
+  static constexpr uint32_t DEC_LENGTH = 128u; // delay line
+
+  // bandwidth filters (3906.25 Hz)
+  // taps cover +/-4 sigma of the Gaussian, 2 / (PI * bandwidth) seconds each
+  static constexpr uint32_t NUM_BW = 4u;
+  static constexpr uint32_t BW_HZ[NUM_BW] = {500u, 250u, 100u, 50u};
+  static constexpr uint32_t BW_TAPS[NUM_BW] = {41u, 81u, 201u, 399u};
+  static constexpr uint32_t CW_PAIRS = 200u;   // (399 + 1) / 2
+  static constexpr uint32_t CW_LENGTH = 512u;  // delay line
+
+  // same level as the old filter, so the CW decoders see the same signal
+  static constexpr float GAIN = 1.384f;
+
+  static float h_dec[DEC_PAIRS];
+  static float h_int[DECIMATE][DEC_PHASE];
+  static float h_cw[NUM_BW][CW_PAIRS];
+
+  static FILTER::fir_state_t<DEC_LENGTH> dec_i = {};
+  static FILTER::fir_state_t<DEC_LENGTH> dec_q = {};
+  static FILTER::fir_state_t<CW_LENGTH> cw_i = {};
+  static FILTER::fir_state_t<CW_LENGTH> cw_q = {};
+  static float hist_i[DEC_PHASE];  // bandwidth filter output, newest at [0]
+  static float hist_q[DEC_PHASE];
+  static uint32_t phase = 0;
+
+  // tone oscillator
+  static uint32_t active_tone = 0;
+  static float osc_i = 1.0f;
+  static float osc_q = 0.0f;
+  static float step_c = 1.0f;
+  static float step_s = 0.0f;
+
+  static float sinc(const float x)
+  {
+    if (fabsf(x) < 1.0e-6f)
+    {
+      return 1.0f;
+    }
+    return sinf(PI_F * x) / (PI_F * x);
+  }
+
+  // bandwidth in Hz to filter number, 250 Hz if not found
+  static uint32_t bw_index(const uint32_t hz)
+  {
+    for (uint32_t b=0;b<NUM_BW;b++)
+    {
+      if (BW_HZ[b] == hz)
+      {
+        return b;
+      }
+    }
+    return 1u;
+  }
+
+  static bool valid_bandwidth(const uint32_t hz)
+  {
+    for (uint32_t b=0;b<NUM_BW;b++)
+    {
+      if (BW_HZ[b] == hz)
+      {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // compute all the taps, call before core 1 starts the DSP
+  static void init(void)
+  {
+    // decimation filter: Blackman windowed sinc, cut off at FS2 / 2
+    // one extra zero tap makes 72, 9 taps for each interpolation phase
+    float h[DEC_TAPS + 1u];
+    float sum = 0.0f;
+    const float c = (float)(DEC_TAPS - 1u) / 2.0f;
+    for (uint32_t k=0;k<DEC_TAPS;k++)
+    {
+      const float x = (float)k - c;
+      const float a = 2.0f * PI_F * (float)k / (float)(DEC_TAPS - 1u);
+      const float window = 0.42f - 0.5f * cosf(a) + 0.08f * cosf(2.0f * a);
+      h[k] = sinc(x / (float)DECIMATE) * window;
+      sum += h[k];
+    }
+    h[DEC_TAPS] = 0.0f;
+    for (uint32_t k=0;k<DEC_TAPS;k++)
+    {
+      h[k] /= sum;
+    }
+    for (uint32_t k=0;k<DEC_PAIRS;k++)
+    {
+      h_dec[k] = h[k];
+    }
+    h_dec[DEC_PAIRS - 1u] *= 0.5f;
+    for (uint32_t p=0;p<DECIMATE;p++)
+    {
+      for (uint32_t j=0;j<DEC_PHASE;j++)
+      {
+        // zero stuffing loses a factor of DECIMATE, put it back here
+        h_int[p][j] = (float)DECIMATE * h[p + DECIMATE * j];
+      }
+    }
+
+    // bandwidth filters: sinc of width 0.966 x bandwidth times a Gaussian
+    // of sigma 0.25 x bandwidth (in frequency), -6 dB at the bandwidth
+    for (uint32_t b=0;b<NUM_BW;b++)
+    {
+      const uint32_t centre = (BW_TAPS[b] - 1u) / 2u;
+      const float bw = (float)BW_HZ[b];
+      const float width = 0.966f * bw;
+      const float sigma = 2.0f / (PI_F * bw);
+      float total = 0.0f;
+      for (uint32_t k=0;k<CW_PAIRS;k++)
+      {
+        h_cw[b][k] = 0.0f;
+      }
+      for (uint32_t k=0;k<=centre;k++)
+      {
+        const float t = ((float)k - (float)centre) / FS2;
+        const float g = expf(-(t * t) / (2.0f * sigma * sigma));
+        h_cw[b][k] = sinc(width * t) * g;
+        total += (k < centre) ? 2.0f * h_cw[b][k] : h_cw[b][k];
+      }
+      for (uint32_t k=0;k<=centre;k++)
+      {
+        h_cw[b][k] /= total;
+      }
+      h_cw[b][centre] *= 0.5f;
+    }
+  }
+
+  // decimation filter output from the delay line
+  static inline float __not_in_flash_func(decimate)(const float * a)
+  {
+    const float * b = a + (DEC_TAPS - 1u);
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float acc2 = 0.0f;
+    float acc3 = 0.0f;
+    for (uint32_t k=0;k<DEC_PAIRS;k+=4u)
+    {
+      acc0 += h_dec[k + 0u] * (a[0] + b[0]);
+      acc1 += h_dec[k + 1u] * (a[1] + b[-1]);
+      acc2 += h_dec[k + 2u] * (a[2] + b[-2]);
+      acc3 += h_dec[k + 3u] * (a[3] + b[-3]);
+      a += 4;
+      b -= 4;
+    }
+    return (acc0 + acc1) + (acc2 + acc3);
+  }
+
+  // one input sample (31.25 kHz) in, one audio sample out
+  static float __not_in_flash_func(process)(const float in_i, const float in_q, const uint32_t tone, const uint32_t bandwidth)
+  {
+    if (tone != active_tone)
+    {
+      // only when the CW tone changes
+      active_tone = tone;
+      const float w = 2.0f * PI_F * (float)tone / (float)SAMPLERATE;
+      step_c = cosf(w);
+      step_s = sinf(w);
+    }
+
+    // advance the oscillator, hold the amplitude at one
+    const float ni = osc_i * step_c - osc_q * step_s;
+    const float nq = osc_i * step_s + osc_q * step_c;
+    const float g = 1.5f - 0.5f * (ni * ni + nq * nq);
+    osc_i = ni * g;
+    osc_q = nq * g;
+
+    // move the CW signal from -tone to zero
+    const float zi = in_i * osc_i - in_q * osc_q;
+    const float zq = in_i * osc_q + in_q * osc_i;
+    const float * const xi = FILTER::fir_push<DEC_LENGTH>(dec_i, zi);
+    const float * const xq = FILTER::fir_push<DEC_LENGTH>(dec_q, zq);
+
+    phase++;
+    if (phase == DECIMATE)
+    {
+      // every 8th sample: decimate and filter
+      phase = 0;
+      const float di = decimate(xi);
+      const float dq = decimate(xq);
+      float yi = 0.0f;
+      float yq = 0.0f;
+      const uint32_t b = bw_index(bandwidth);
+      switch (b)
+      {
+        case 0:
+        {
+          yi = FILTER::fir_sym<BW_TAPS[0], CW_LENGTH>(cw_i, di, h_cw[0]);
+          yq = FILTER::fir_sym<BW_TAPS[0], CW_LENGTH>(cw_q, dq, h_cw[0]);
+          break;
+        }
+        case 1:
+        {
+          yi = FILTER::fir_sym<BW_TAPS[1], CW_LENGTH>(cw_i, di, h_cw[1]);
+          yq = FILTER::fir_sym<BW_TAPS[1], CW_LENGTH>(cw_q, dq, h_cw[1]);
+          break;
+        }
+        case 2:
+        {
+          yi = FILTER::fir_sym<BW_TAPS[2], CW_LENGTH>(cw_i, di, h_cw[2]);
+          yq = FILTER::fir_sym<BW_TAPS[2], CW_LENGTH>(cw_q, dq, h_cw[2]);
+          break;
+        }
+        default:
+        {
+          yi = FILTER::fir_sym<BW_TAPS[3], CW_LENGTH>(cw_i, di, h_cw[3]);
+          yq = FILTER::fir_sym<BW_TAPS[3], CW_LENGTH>(cw_q, dq, h_cw[3]);
+          break;
+        }
+      }
+      for (uint32_t j=DEC_PHASE-1u;j>0;j--)
+      {
+        hist_i[j] = hist_i[j - 1u];
+        hist_q[j] = hist_q[j - 1u];
+      }
+      hist_i[0] = yi;
+      hist_q[0] = yq;
+    }
+
+    // interpolate back to 31.25 kHz
+    const float * const h = h_int[phase];
+    float oi = 0.0f;
+    float oq = 0.0f;
+    for (uint32_t j=0;j<DEC_PHASE;j++)
+    {
+      oi += h[j] * hist_i[j];
+      oq += h[j] * hist_q[j];
+    }
+
+    // back up to the tone, the real part is the audio
+    return GAIN * (oi * osc_i - oq * osc_q);
+  }
+}
+
 namespace DSP
 {
   // --------------------------------------------------------------------------
@@ -76,6 +420,19 @@ namespace DSP
     }
     i = (int32_t)fi;
     q = (int32_t)fq;
+  }
+
+  // 24-bit sample (bits 31..8) to 16 bits, rounded to nearest
+  // a plain >> adds -0.5 LSB of DC, which sits on the dial frequency
+  static inline int16_t __not_in_flash_func(to16)(const int32_t x)
+  {
+    int32_t y = (x >> 16) + ((x >> 15) & 1);
+    // rounding can reach 32768 at full scale
+    if (y > 32767)
+    {
+      y = 32767;
+    }
+    return (int16_t)y;
   }
 
   static notch_t notch;
@@ -450,21 +807,19 @@ namespace DSP
     return agc(ft8_audio * 32768.0f);
   }
 
-  static const int16_t __not_in_flash_func(process_cw)(const int16_t in_i,const int16_t in_q,float &sig)
+  static const int16_t __not_in_flash_func(process_cw)(
+    const int16_t in_i,
+    const int16_t in_q,
+    const uint32_t tone,
+    const uint32_t bandwidth,
+    float &sig)
   {
     // remove DC
     const float ii = FILTER::dc1f((float)in_i / 32768.0f);
     const float qq = FILTER::dc2f((float)in_q / 32768.0f);
 
-    // phase shift IQ +/- 45
-    const float p45 = FILTER::fap1f(ii);
-    const float n45 = FILTER::fap2f(qq);
-
-    // reject image
-    const float ssb = p45 - n45;
-
-    // BPF for CW
-    sig = FILTER::bpf_700f(ssb);
+    // CW filter centred on the tone, also rejects the image (see CWF)
+    sig = CWF::process(ii, qq, tone, bandwidth);
 
     // AGC returns 12 bit value
     return agc(sig * 32768.0f);

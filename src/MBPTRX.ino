@@ -1,6 +1,6 @@
 /*
  *
- * MBPTRX Version 10.8.240
+ * MBPTRX Version 11.2.240
  *
  * Copyright 2026 Ian Mitchell VK7IAN
  * Licenced under the GNU GPL Version 3
@@ -129,6 +129,10 @@
  *  10.6.240 FT8 CQ issue fixed
  *  10.7.240 SI5351 tuning improvement
  *  10.8.240 birdie removal
+ *  10.9.240 tuning with fixed spectrum
+ *  11.0.240 more CW bandwidths
+ *  11.1.240 CW spot function
+ *  11.2.240 spectrum solid fill
  */
 
 //#define DEBUGGING_SKIP
@@ -184,13 +188,14 @@
 #error set SI5351_PLL_VCO_MIN to 440000000 in si5351.h
 #endif
 
-#define VERSION_STRING "  V10.8."
+#define VERSION_STRING "  V11.2."
 #define CW_TIMEOUT 800u
 #define MENU_TIMEOUT 5000u
 #define VOX_LEVEL 100u
 #define VOX_TIMEOUT 250u
 #define POPUP_TIMEOUT 5000u
 #define TX_LEVEL_TIMEOUT 1500u
+#define SPECTRUM_FILL LCD_RED
 #define BAND_80M 0
 #define BAND_40M 1
 #define BAND_30M 2
@@ -209,6 +214,8 @@
 #define DEFAULT_STEP 1000ul
 #define DEFAULT_CW_SPEED 60ul
 #define DEFAULT_SIDETONE 700ul
+#define DEFAULT_CW_BANDWIDTH 250ul
+#define DOUBLE_PRESS_TIME 350ul
 #define DEFAULT_CW_LEVEL 2ul
 #define DEFAULT_MICGAIN 100ul
 #define DEFAULT_MICPROC 0ul
@@ -434,6 +441,7 @@ volatile static struct
   int8_t slevel[NUM_BANDS];
   char callsign[16];
   char grid[16];
+  uint32_t cw_bandwidth;
 }
 radio =
 {
@@ -471,7 +479,8 @@ radio =
   {0,0,0,0,0,0,0,0,0},
   {0,0,0,0,0,0,0,0,0},
   "",
-  ""
+  "",
+  DEFAULT_CW_BANDWIDTH
 };
 
 static struct
@@ -561,6 +570,9 @@ volatile static char cw_decode_buf[32] = "";
 volatile static uint32_t wp = 0;
 static uint8_t water[WATERFALL_ROWS][LCD_WIDTH] = {0};
 static uint8_t magnitude[1024] = {0};
+
+// where the receive LO is tuned (before IF_SHIFT), for CW spot
+static uint32_t rx_lo_frequency = 0;
 
 /*
  * Callsign and 4-character Maidenhead grid entry for uDST / MBPTRX.
@@ -858,10 +870,138 @@ static void restore_settings(void)
   EEPROM.end();
 }
 
+// ---------------------------------------------------------------------------
+// Fixed spectrum
+//
+// Centre (the default): the receive LO follows the dial, so the dial
+// frequency is always in the middle of the spectrum, as before.
+//
+// Fixed (SSB and CW only): the receive LO stays on 'centre' and tuning moves
+// a cursor across a still spectrum. NCO::tune() moves the tuned signal from
+// its place in the spectrum to zero, so the demodulators are unchanged. When
+// the cursor comes within MARGIN_HZ of an edge the spectrum moves instead.
+// USB and LSB stop SSB_EDGE_HZ from the edge their passband points to, so
+// the audio stays inside the clean +/-14 kHz of the front end's filter.
+//
+// Never saved: the radio always starts in Centre.
+// ---------------------------------------------------------------------------
+namespace FIXED
+{
+  static constexpr int32_t EDGE_HZ = 14000;    // edge of the spectrum (the -14/+14 kHz labels)
+  static constexpr int32_t MARGIN_HZ = 1500;   // the cursor stops this far from an edge
+  static constexpr int32_t SSB_EDGE_HZ = 3000; // SSB: on the side its passband points to
+  static constexpr int32_t JUMP_HZ = 20000;    // a bigger change (band change) starts in the middle
+  static constexpr float HZ_PER_PIXEL = (float)SAMPLERATE / 256.0f; // 4 FFT bins, 122.07 Hz
+
+  static bool enabled = false;          // Fixed selected in the menu
+  static uint32_t centre = 0;           // receive LO before IF_SHIFT, 0 = not set
+  static int32_t nco_hz = 0;            // tuning done by NCO::tune(), CW offset included
+  static float shift_hz = 0.0f;         // centre movement not yet applied to the waterfall
+  static bool clear_waterfall = false;  // the old waterfall no longer lines up
+
+  static bool active(void)
+  {
+    if (!enabled)
+    {
+      return false;
+    }
+    switch (radio.mode)
+    {
+      case MODE_LSB:
+      case MODE_USB:
+      case MODE_CWL:
+      case MODE_CWU:
+      {
+        return true;
+      }
+      default:
+      {
+        return false;
+      }
+    }
+  }
+
+  // the dial frequency's offset from the centre of the spectrum
+  static int32_t offset(void)
+  {
+    return (int32_t)radio.frequency - (int32_t)centre;
+  }
+
+  // pixel column of an offset from the centre of the spectrum
+  // (the centre is in column 119, POS_CENTER_LEFT)
+  static int32_t column(const int32_t hz)
+  {
+    return (int32_t)floorf(119.5f + (float)hz / HZ_PER_PIXEL);
+  }
+
+  // keep the dial inside the limits by moving the centre
+  // called by set_frequency() in receive
+  static void follow(void)
+  {
+    if (!active())
+    {
+      // Centre: start in the middle again when Fixed comes back
+      if (centre != 0)
+      {
+        clear_waterfall = true;
+      }
+      centre = 0;
+      nco_hz = 0;
+      shift_hz = 0.0f;
+      return;
+    }
+    const int32_t d = offset();
+    if (centre == 0)
+    {
+      // first use: start in the middle
+      centre = radio.frequency;
+      shift_hz = 0.0f;
+      return;
+    }
+    if (d > JUMP_HZ || d < -JUMP_HZ)
+    {
+      // band change: start in the middle
+      centre = radio.frequency;
+      shift_hz = 0.0f;
+      clear_waterfall = true;
+      return;
+    }
+    int32_t upper = EDGE_HZ - MARGIN_HZ;
+    int32_t lower = MARGIN_HZ - EDGE_HZ;
+    if (radio.mode == MODE_USB)
+    {
+      upper = EDGE_HZ - SSB_EDGE_HZ;
+    }
+    if (radio.mode == MODE_LSB)
+    {
+      lower = SSB_EDGE_HZ - EDGE_HZ;
+    }
+    int32_t move = 0;
+    if (d > upper)
+    {
+      move = d - upper;
+    }
+    if (d < lower)
+    {
+      move = d - lower;
+    }
+    centre = (uint32_t)((int32_t)centre + move);
+    shift_hz += (float)move;
+  }
+
+  // whole pixels the waterfall has to move, the rest is kept for later
+  static int32_t take_shift(void)
+  {
+    const int32_t pixels = (int32_t)(shift_hz / HZ_PER_PIXEL);
+    shift_hz -= (float)pixels * HZ_PER_PIXEL;
+    return pixels;
+  }
+}
+
 static void set_frequency(const uint32_t ft8_offset = 0u)
 {
   volatile static uint32_t old_quadrature_divisor = 0u;
-  const uint32_t quadrature_divisor = UTIL::quadrature_divisor(radio.frequency);
+  static uint64_t old_f = 0u;
   const int32_t cwoffset = radio.tx_enable?0:radio.sidetone;
   // receive LO offset for the 62.5 kHz front end (see dsp.h)
   const int32_t ifshift = radio.tx_enable?0:IF_SHIFT;
@@ -871,16 +1011,38 @@ static void set_frequency(const uint32_t ft8_offset = 0u)
     case MODE_CWL: rx_cwoffset = +cwoffset; break;
     case MODE_CWU: rx_cwoffset = -cwoffset; break;
   }
-  const uint64_t f = SI5351_FREQ_MULT * (radio.frequency+rx_cwoffset+ifshift) + ft8_offset;
+  // where the LO is tuned, before IF_SHIFT
+  uint32_t lo_frequency = radio.frequency+rx_cwoffset;
+  if (!radio.tx_enable)
+  {
+    // fixed spectrum: the LO stays on the centre, the NCO tunes the rest
+    FIXED::follow();
+    if (FIXED::active())
+    {
+      lo_frequency = FIXED::centre;
+      FIXED::nco_hz = (int32_t)radio.frequency+rx_cwoffset-(int32_t)FIXED::centre;
+    }
+    NCO::offset_hz = FIXED::nco_hz;
+    rx_lo_frequency = lo_frequency;
+  }
+  const uint32_t quadrature_divisor = UTIL::quadrature_divisor(lo_frequency);
+  const uint64_t f = SI5351_FREQ_MULT * (lo_frequency+ifshift) + ft8_offset;
   const uint64_t p = f * quadrature_divisor;
   if (old_quadrature_divisor == quadrature_divisor)
   {
+    if (f == old_f)
+    {
+      // LO unchanged: tuning inside a fixed spectrum is the NCO alone
+      return;
+    }
     // same even integer divider: only the PLL moves, both
     // multisynths keep their ratio and stay in quadrature
+    old_f = f;
     SI5351.set_pll(p,SI5351_PLLA);
     return;
   }
   old_quadrature_divisor = quadrature_divisor;
+  old_f = f;
   SI5351.set_freq_manual(f,p,SI5351_CLK0);
   SI5351.set_freq_manual(f,p,SI5351_CLK1);
   SI5351.set_phase(SI5351_CLK0,0);
@@ -1149,6 +1311,10 @@ void setup(void)
 
   // unmute
   unmute();
+
+  // set CW filter taps
+  // before core 1 starts DSP
+  CWF::init();
 
   setup_complete = true;
 }
@@ -1683,14 +1849,16 @@ static void show_cw_settings(void)
     const char *sz_level = "";
     switch (radio.cw_level)
     {
-      case 1u: sz_level = "LOW"; break;
-      case 2u: sz_level = "MED"; break;
+      case 1u: sz_level = "LO"; break;
+      case 2u: sz_level = "MD"; break;
       case 3u: sz_level = "HI";  break;
     }
-    lcd.print(" Level:");
+    lcd.print(" Lev:");
     lcd.print(sz_level);
-    lcd.print(" Sidetone:");
+    lcd.print(" Tone:");
     lcd.print(radio.sidetone);
+    lcd.print(" BW:");
+    lcd.print(radio.cw_bandwidth);
     if (radio.cwdecode!=0)
     {
       lcd.drawRect(176,POS_CW_SETTINGS_Y-2,12,11,LCD_RED);
@@ -1830,11 +1998,44 @@ static void show_cw_decode(void)
   lcd.print(z_buf);
 }
 
+// move every waterfall row sideways by 'pixels'
+// positive: the spectrum has moved up in frequency, so the rows move left
+static void shift_waterfall(const int32_t pixels)
+{
+  if (pixels >= (int32_t)LCD_WIDTH || pixels <= -(int32_t)LCD_WIDTH)
+  {
+    memset(water,0,sizeof(water));
+    return;
+  }
+  for (uint32_t r=0;r<WATERFALL_ROWS;r++)
+  {
+    if (pixels > 0)
+    {
+      for (int32_t x=0;x<(int32_t)LCD_WIDTH;x++)
+      {
+        const int32_t from = x + pixels;
+        water[r][x] = (from < (int32_t)LCD_WIDTH) ? water[r][from] : 0u;
+      }
+    }
+    else
+    {
+      for (int32_t x=(int32_t)LCD_WIDTH-1;x>=0;x--)
+      {
+        const int32_t from = x + pixels;
+        water[r][x] = (from >= 0) ? water[r][from] : 0u;
+      }
+    }
+  }
+}
+
 static void show_spectrum(void)
 {
   // show the spectrum
   static const int32_t LSB_OFFSET = 0;
   static const int32_t USB_OFFSET = 0;
+  // fixed spectrum: the passband marker and the cursor move with the tuning
+  const bool fixed = !radio.tx_enable && FIXED::active();
+  const int32_t fx = fixed ? (FIXED::column(FIXED::nco_hz) - POS_CENTER_LEFT) : 0;
   if (radio.tx_enable)
   {
     switch (radio.mode)
@@ -1916,7 +2117,7 @@ static void show_spectrum(void)
       {
         for (uint32_t x=0;x<20;x++)
         {
-          lcd.drawLine(POS_CENTER_LEFT-x+LSB_OFFSET,POS_WATER_Y,POS_CENTER_LEFT-x+LSB_OFFSET,POS_WATER_Y+31,LCD_MODE);
+          lcd.drawLine(POS_CENTER_LEFT-x+LSB_OFFSET+fx,POS_WATER_Y,POS_CENTER_LEFT-x+LSB_OFFSET+fx,POS_WATER_Y+31,LCD_MODE);
         }
         break;
       }
@@ -1924,7 +2125,7 @@ static void show_spectrum(void)
       {
         for (uint32_t x=0;x<20;x++)
         {
-          lcd.drawLine(POS_CENTER_RIGHT+x+USB_OFFSET,POS_WATER_Y,POS_CENTER_RIGHT+x+USB_OFFSET,POS_WATER_Y+31,LCD_MODE);
+          lcd.drawLine(POS_CENTER_RIGHT+x+USB_OFFSET+fx,POS_WATER_Y,POS_CENTER_RIGHT+x+USB_OFFSET+fx,POS_WATER_Y+31,LCD_MODE);
         }
         break;
       }
@@ -1973,22 +2174,53 @@ static void show_spectrum(void)
         break;
       }
       case MODE_CWL:
-      {
-        for (uint32_t x=0;x<10;x++)
-        {
-          lcd.drawLine(POS_CENTER_LEFT-x,POS_WATER_Y,POS_CENTER_LEFT-x,POS_WATER_Y+31,LCD_MODE);
-        }
-        break;
-      }
       case MODE_CWU:
       {
-        for (uint32_t x=0;x<10;x++)
+        // the CW filter, centred on the dial frequency
+        // (the CW signal is tone away from the LO)
+        int32_t cx = 0;
+        if (fixed)
         {
-          lcd.drawLine(POS_CENTER_RIGHT+x,POS_WATER_Y,POS_CENTER_RIGHT+x,POS_WATER_Y+31,LCD_MODE);
+          cx = FIXED::column(FIXED::offset());
+        }
+        else if (radio.mode==MODE_CWL)
+        {
+          cx = FIXED::column(-(int32_t)radio.sidetone);
+        }
+        else
+        {
+          cx = FIXED::column((int32_t)radio.sidetone);
+        }
+        // marker width for each CW bandwidth (odd, so it centres on cx)
+        // wider than the true 122 Hz per pixel scale so each one can be seen
+        int32_t w = 7;
+        switch (radio.cw_bandwidth)
+        {
+          case 500u: w = 9; break;
+          case 250u: w = 7; break;
+          case 100u: w = 5; break;
+          case 50u:  w = 3; break;
+        }
+        const int32_t x0 = cx-w/2;
+        for (int32_t x=0;x<w;x++)
+        {
+          lcd.drawLine(x0+x,POS_WATER_Y,x0+x,POS_WATER_Y+31,LCD_MODE);
         }
         break;
       }
     }
+  }
+
+  // fixed spectrum: keep the waterfall lined up with the spectrum
+  if (FIXED::clear_waterfall)
+  {
+    FIXED::clear_waterfall = false;
+    memset(water,0,sizeof(water));
+  }
+  const int32_t shift = FIXED::take_shift();
+  if (shift != 0)
+  {
+    shift_waterfall(shift);
   }
 
   // greatest of 4 adjacent magnitudes
@@ -2022,6 +2254,14 @@ static void show_spectrum(void)
   // draw the spectrum
   if (radio.spectype==SPECTRUM_WIND)
   {
+    // solid fill from the trace down to the bottom
+    for (uint32_t x=0;x<LCD_WIDTH;x++)
+    {
+      const int32_t v = water[wp][x];
+      const int32_t y = POS_WATER_Y+31-v;
+      lcd.drawFastVLine(x,y,v+1,SPECTRUM_FILL);
+    }
+    // then the trace on top
     for (uint32_t x=0;x<LCD_WIDTH-1;x++)
     {
       const int32_t v0 = water[wp][x];
@@ -2053,6 +2293,13 @@ static void show_spectrum(void)
       const int32_t y1 = POS_WATER_Y+30-water[wp][x];
       lcd.drawLine(x0,y0,x1,y1,LCD_BLACK);
     }
+  }
+
+  // fixed spectrum: the cursor marks the dial frequency
+  if (fixed)
+  {
+    const int32_t cx = FIXED::column(FIXED::offset());
+    lcd.drawLine(cx,POS_WATER_Y,cx,POS_WATER_Y+31,LCD_CYAN);
   }
 
   // draw the waterfall
@@ -2595,25 +2842,20 @@ void __not_in_flash_func(loop1)(void)
       {
         vox_triggered = true;
       }
+      // spectrum: taken before the fine tuning, so a fixed spectrum stays fixed
+      adc_data_i[adc_sample_p] = DSP::to16(ii);
+      adc_data_q[adc_sample_p] = DSP::to16(qq);
+      adc_sample_p = (adc_sample_p+1) & (MAX_ADC_SAMPLES-1);
+      // fixed spectrum: move the tuned signal from its place in the
+      // spectrum to zero (nothing to do in Centre)
+      NCO::tune(ii, qq);
       // round to nearest, not down: a plain >> adds -0.5 LSB of DC,
-      // which now sits on the dial frequency (centre of the spectrum)
+      // which sits on the dial frequency (centre of the spectrum)
       // FM uses all 24 bits from the ADC
       const int32_t ii24 = (ii >> 8) + ((ii >> 7) & 1);
       const int32_t qq24 = (qq >> 8) + ((qq >> 7) & 1);
-      ii = (ii >> 16) + ((ii >> 15) & 1);
-      qq = (qq >> 16) + ((qq >> 15) & 1);
-      // rounding can reach 32768 at full scale
-      if (ii > 32767)
-      {
-        ii = 32767;
-      }
-      if (qq > 32767)
-      {
-        qq = 32767;
-      }      
-      adc_data_i[adc_sample_p] = (int16_t)ii;
-      adc_data_q[adc_sample_p] = (int16_t)qq;
-      adc_sample_p = (adc_sample_p+1) & (MAX_ADC_SAMPLES-1);
+      ii = DSP::to16(ii);
+      qq = DSP::to16(qq);
       int32_t dac_audio = 0;
       float ft8_audio = 0.0f;
       float cwsig = 0.0f;
@@ -2621,17 +2863,19 @@ void __not_in_flash_func(loop1)(void)
       const uint8_t nb = radio.nblevel;
       const uint8_t bw = radio.bandwidth - 1;
       const uint32_t sqelch = radio.squelch;
+      const uint32_t st = radio.sidetone;
+      const uint32_t wb = radio.cw_bandwidth;
       switch (radio.mode)
       {
-        case MODE_LSB: dac_audio = DSP::process_ssb(qq,ii,jnr,bw,nb); break;
-        case MODE_USB: dac_audio = DSP::process_ssb(ii,qq,jnr,bw,nb); break;
-        case MODE_AM:  dac_audio = DSP::process_am(ii,qq,jnr);        break;
-        case MODE_CWL: dac_audio = DSP::process_cw(qq,ii,cwsig);      break;
-        case MODE_CWU: dac_audio = DSP::process_cw(ii,qq,cwsig);      break;
-        case MODE_DGL: dac_audio = DSP::process_dig(qq,ii);           break;
-        case MODE_DGU: dac_audio = DSP::process_dig(ii,qq);           break;
-        case MODE_FT8: dac_audio = DSP::process_ft8(ii,qq,ft8_audio); break;
-        case MODE_FM:  dac_audio = FM::process_rx(ii24,qq24,sqelch);  break;
+        case MODE_LSB: dac_audio = DSP::process_ssb(qq,ii,jnr,bw,nb);  break;
+        case MODE_USB: dac_audio = DSP::process_ssb(ii,qq,jnr,bw,nb);  break;
+        case MODE_AM:  dac_audio = DSP::process_am(ii,qq,jnr);         break;
+        case MODE_CWL: dac_audio = DSP::process_cw(qq,ii,st,wb,cwsig); break;
+        case MODE_CWU: dac_audio = DSP::process_cw(ii,qq,st,wb,cwsig); break;
+        case MODE_DGL: dac_audio = DSP::process_dig(qq,ii);            break;
+        case MODE_DGU: dac_audio = DSP::process_dig(ii,qq);            break;
+        case MODE_FT8: dac_audio = DSP::process_ft8(ii,qq,ft8_audio);  break;
+        case MODE_FM:  dac_audio = FM::process_rx(ii24,qq24,sqelch);   break;
       }
       if (radio.mode==MODE_FT8)
       {
@@ -2751,6 +2995,187 @@ static void remove_birdie(uint8_t mag[])
 }
 #endif
 
+// ---------------------------------------------------------------------------
+// CW spot
+//
+// Double press the encoder in CWL or CWU: the strongest CW signal within
+// +/-300 Hz of the dial is found and the dial moved onto it, so it sits in
+// the middle of a narrow CW filter at the CW tone.
+//
+// Uses the spectrum samples (before the fine tuning). For each of 8 blocks
+// of 1024 samples (about 33 ms each, so key up gaps don't matter) the power
+// is measured every 5 Hz from -300 to +300 Hz around the dial, Hann
+// window. The peak of the sum is refined between the 5 Hz points by fitting
+// a parabola to the dB values, which is good to a few Hz.
+//
+// In the I/Q, a signal at RF is at (LO - RF), so RF = LO - baseband.
+// ---------------------------------------------------------------------------
+namespace SPOT
+{
+  static constexpr uint32_t BLOCKS = 8u;
+  static constexpr int32_t STEP_HZ = 5;
+  static constexpr int32_t HALF = 60;                // +/-300 Hz
+  static constexpr int32_t POINTS = 2*HALF+1;
+  static constexpr int32_t GUARD = 16;               // +/-80 Hz is the signal
+  static constexpr float THRESHOLD = 10.0f;          // 10 dB above the rest
+
+  static bool active = false;
+  static bool skip = false;
+  static uint32_t count = 0;
+  static uint32_t lo = 0;
+  static uint32_t dial = 0;
+  static float power[POINTS];
+  static float window[SPECTRUM_BUFFER];
+  static bool window_ready = false;
+  static float xr[SPECTRUM_BUFFER];
+  static float xi[SPECTRUM_BUFFER];
+  static char sz_result[16];
+
+  static bool cw_receive(void)
+  {
+    return !radio.tx_enable && (radio.mode==MODE_CWL || radio.mode==MODE_CWU);
+  }
+
+  static void start(void)
+  {
+    if (!cw_receive())
+    {
+      return;
+    }
+    if (!window_ready)
+    {
+      for (uint32_t n=0;n<SPECTRUM_BUFFER;n++)
+      {
+        window[n] = 0.5f-0.5f*cosf(2.0f*3.14159265f*(float)n/(float)SPECTRUM_BUFFER);
+      }
+      window_ready = true;
+    }
+    for (int32_t k=0;k<POINTS;k++)
+    {
+      power[k] = 0.0f;
+    }
+    count = 0;
+    lo = rx_lo_frequency;
+    dial = radio.frequency;
+    // the first block may be from before the button was pressed
+    skip = true;
+    active = true;
+  }
+
+  static void finish(void)
+  {
+    active = false;
+    int32_t peak = 0;
+    for (int32_t k=1;k<POINTS;k++)
+    {
+      if (power[k]>power[peak])
+      {
+        peak = k;
+      }
+    }
+    // the average away from the peak
+    float noise = 0.0f;
+    uint32_t n = 0;
+    for (int32_t k=0;k<POINTS;k++)
+    {
+      if (k<peak-GUARD || k>peak+GUARD)
+      {
+        noise += power[k];
+        n++;
+      }
+    }
+    if (n>0)
+    {
+      noise /= (float)n;
+    }
+    // at the edge it's probably the skirt of a signal further away
+    if (peak<2 || peak>POINTS-3 || power[peak]<THRESHOLD*noise)
+    {
+      set_popup("No signal found","CW SPOT:",1000ul);
+      return;
+    }
+    // between the 5 Hz points
+    const float a = 10.0f*log10f(power[peak-1]+1.0e-12f);
+    const float b = 10.0f*log10f(power[peak]+1.0e-12f);
+    const float c = 10.0f*log10f(power[peak+1]+1.0e-12f);
+    float delta = 0.0f;
+    const float d = a-2.0f*b+c;
+    if (d<0.0f)
+    {
+      delta = 0.5f*(a-c)/d;
+    }
+    if (delta>0.5f)
+    {
+      delta = 0.5f;
+    }
+    if (delta<-0.5f)
+    {
+      delta = -0.5f;
+    }
+    const int32_t f0 = (int32_t)lo-(int32_t)dial;
+    const float baseband = (float)f0+((float)(peak-HALF)+delta)*(float)STEP_HZ;
+    int32_t frequency = (int32_t)lo-(int32_t)lroundf(baseband);
+    frequency = constrain(frequency,(int32_t)bands[radio.band].lo,(int32_t)bands[radio.band].hi);
+    const int32_t moved = frequency-(int32_t)dial;
+    // the main loop sees the change and retunes
+    radio.frequency = (uint32_t)frequency;
+    snprintf(sz_result,sizeof(sz_result),"%+ld Hz",(long)moved);
+    set_popup((const char *)sz_result,"CW SPOT:");
+  }
+
+  // one block of spectrum samples
+  static void accumulate(const int16_t re[],const int16_t im[])
+  {
+    if (!active)
+    {
+      return;
+    }
+    if (!cw_receive() || radio.frequency!=dial)
+    {
+      // tuned away, changed mode or transmitting
+      active = false;
+      return;
+    }
+    if (skip)
+    {
+      skip = false;
+      return;
+    }
+    for (uint32_t n=0;n<SPECTRUM_BUFFER;n++)
+    {
+      xr[n] = window[n]*(float)re[n];
+      xi[n] = window[n]*(float)im[n];
+    }
+    const int32_t f0 = (int32_t)lo-(int32_t)dial;
+    for (int32_t k=0;k<POINTS;k++)
+    {
+      // power at baseband frequency f
+      const float f = (float)(f0+(k-HALF)*STEP_HZ);
+      const float w = -2.0f*3.14159265f*f/(float)SAMPLERATE;
+      const float step_c = cosf(w);
+      const float step_s = sinf(w);
+      float osc_c = 1.0f;
+      float osc_s = 0.0f;
+      float acc_r = 0.0f;
+      float acc_i = 0.0f;
+      for (uint32_t n=0;n<SPECTRUM_BUFFER;n++)
+      {
+        acc_r += xr[n]*osc_c-xi[n]*osc_s;
+        acc_i += xr[n]*osc_s+xi[n]*osc_c;
+        const float t = osc_c*step_c-osc_s*step_s;
+        osc_s = osc_c*step_s+osc_s*step_c;
+        osc_c = t;
+      }
+      power[k] += acc_r*acc_r+acc_i*acc_i;
+    }
+    count++;
+    if (count>=BLOCKS)
+    {
+      finish();
+    }
+  }
+}
+
 static void process_spectrum(void)
 {
   uint32_t offset = 0;
@@ -2779,6 +3204,7 @@ static void process_spectrum(void)
     data_re[i] = adc_data_i[i+offset];
     data_im[i] = adc_data_q[i+offset];
   }
+  SPOT::accumulate(data_re,data_im);
   spectrum::process(data_re,data_im,magnitude,gain,radio.frequency);
 #if defined(BIRDIE_REMOVAL) || defined(BIRDIE_FIND)
   if (!radio.tx_enable && radio.frequency>=BIRDIE_F_MIN && radio.frequency<=BIRDIE_F_MAX)
@@ -5425,13 +5851,15 @@ void loop(void)
   static bool old_ft8_autocal = radio.ft8_autocal;
   static bool old_ft8_monitor = radio.ft8_monitor;
   static bool old_iambic_b = radio.iambic_b;
+  static bool old_fixed = FIXED::enabled;
   static mode_t old_mode = radio.mode;
 
   // process button press
   // short press: change step
   // long press: menu options
-  enum button_state_t {BUTTON_IDLE,BUTTON_TEST_SHORT,BUTTON_WAIT_RELEASE};
-  enum button_action_t {BUTTON_NO_PRESS,BUTTON_SHORT_PRESS,BUTTON_LONG_PRESS};
+  // double press: CW spot (CWL and CWU only)
+  enum button_state_t {BUTTON_IDLE,BUTTON_TEST_SHORT,BUTTON_WAIT_DOUBLE,BUTTON_WAIT_RELEASE};
+  enum button_action_t {BUTTON_NO_PRESS,BUTTON_SHORT_PRESS,BUTTON_LONG_PRESS,BUTTON_DOUBLE_PRESS};
   static button_state_t button_state = BUTTON_IDLE;
   static uint32_t button_timer = 0;
   button_action_t button_action = BUTTON_NO_PRESS;
@@ -5481,6 +5909,10 @@ void loop(void)
         case OPTION_SIDETONE_700:    radio.sidetone = 700u;                          break;
         case OPTION_SIDETONE_750:    radio.sidetone = 750u;                          break;
         case OPTION_SIDETONE_800:    radio.sidetone = 800u;                          break;
+        case OPTION_CWBW_500:        radio.cw_bandwidth = 500u;                      break;
+        case OPTION_CWBW_250:        radio.cw_bandwidth = 250u;                      break;
+        case OPTION_CWBW_100:        radio.cw_bandwidth = 100u;                      break;
+        case OPTION_CWBW_50:         radio.cw_bandwidth = 50u;                       break;
         case OPTION_SIDETONE_LOW:    radio.cw_level = 1u;                            break;
         case OPTION_SIDETONE_MED:    radio.cw_level = 2u;                            break;
         case OPTION_SIDETONE_HI:     radio.cw_level = 3u;                            break;
@@ -5496,6 +5928,8 @@ void loop(void)
         case OPTION_CWDECODE_OFF:    radio.cwdecode = 0;                             break;
         case OPTION_SPECTRUM_WIND:   radio.spectype = SPECTRUM_WIND;                 break;
         case OPTION_SPECTRUM_GRASS:  radio.spectype = SPECTRUM_GRASS;                break;
+        case OPTION_SPECTRUM_FIXED:  FIXED::enabled = true;                          break;
+        case OPTION_SPECTRUM_CENTRE: FIXED::enabled = false;                         break;
         case OPTION_SPEC_SETLEVEL:   set_spectrum_level = true;                      break;
         case OPTION_SPEC_ADJLEVEL:   adj_spectrum_level = true;                      break;
         case OPTION_JNR_LEVEL1:      radio.jnrlevel = JNR_LEVEL1;                    break;
@@ -5643,6 +6077,21 @@ void loop(void)
         set_popup(radio.graph_swr?"Graph SWR":"Numeric SWR");
       }
 
+      // fixed or centre spectrum (not saved)
+      if (FIXED::enabled != old_fixed)
+      {
+        old_fixed = FIXED::enabled;
+        if (FIXED::enabled && !FIXED::active())
+        {
+          set_popup("SSB and CW only","SPECTRUM FIXED:");
+        }
+        else
+        {
+          set_popup(FIXED::enabled?"Spectrum Fixed":"Spectrum Centre","SPECTRUM INFO:",1000u);
+        }
+        set_frequency();
+      }
+
       // iambic keyer mode
       if (radio.iambic_b != old_iambic_b)
       {
@@ -5780,7 +6229,16 @@ void loop(void)
               button_state = BUTTON_IDLE;
               if (now<button_timer)
               {
-                button_action = BUTTON_SHORT_PRESS;
+                if (radio.mode==MODE_CWL || radio.mode==MODE_CWU)
+                {
+                  // CW: wait to see if it's a double press
+                  button_state = BUTTON_WAIT_DOUBLE;
+                  button_timer = now+DOUBLE_PRESS_TIME;
+                }
+                else
+                {
+                  button_action = BUTTON_SHORT_PRESS;
+                }
               }
               delay(50);
               break;
@@ -5789,6 +6247,24 @@ void loop(void)
             {
               button_state = BUTTON_WAIT_RELEASE;
               button_action = BUTTON_LONG_PRESS;
+            }
+            break;
+          }
+          case BUTTON_WAIT_DOUBLE:
+          {
+            if (digitalRead(PIN_ENCBUT)==LOW)
+            {
+              // second press
+              button_state = BUTTON_WAIT_RELEASE;
+              button_action = BUTTON_DOUBLE_PRESS;
+              delay(50);
+              break;
+            }
+            if (millis()>button_timer)
+            {
+              // only one press
+              button_state = BUTTON_IDLE;
+              button_action = BUTTON_SHORT_PRESS;
             }
             break;
           }
@@ -5816,6 +6292,11 @@ void loop(void)
           {
             init_menu();
             radio.menu_active = true;
+            break;
+          }
+          case BUTTON_DOUBLE_PRESS:
+          {
+            SPOT::start();
             break;
           }
         }
