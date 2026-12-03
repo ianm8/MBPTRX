@@ -109,3 +109,7 @@
  * 10.6.240 FT8 CQ issue fixed
  * 10.7.240 SI5351 tuning improvement
  * 10.8.240 birdie removal
+ * 10.9.240 tuning with fixed spectrum
+ * 11.0.240 more CW bandwidths
+ * 11.1.240 CW spot function
+ * 11.2.240 spectrum solid fill
