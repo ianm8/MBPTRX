@@ -1,6 +1,6 @@
 # MBPTRX User Manual
 
-Firmware version 10.3.240
+Firmware version 11.2.240
 
 Copyright 2026 Ian Mitchell VK7IAN. The firmware is licensed under the GNU GPL Version 3.
 
@@ -47,6 +47,8 @@ Main features:
 - 240 x 135 colour display with spectrum and waterfall
 - Automatic mode selection by frequency
 - Selectable receive bandwidth, noise blanker, tunable notch filter and noise reduction
+- CW filters from 500 Hz down to 50 Hz, and a CW spot function that tunes onto a signal for you
+- A spectrum that can stay still while you tune across it with a cursor (Fixed mode)
 - Iambic A and B keyer, straight key input, and two CW decoders
 - Microphone processor and CESSB speech processing
 - Forward power and SWR metering
@@ -63,14 +65,14 @@ Main features:
 | Modes | LSB, USB, CWL, CWU, DGL, DGU, FT8, FM, AM (receive only) |
 | Tuning steps | 10 Hz, 100 Hz, 500 Hz, 1 kHz, 5 kHz, 10 kHz, 100 kHz |
 | SSB receive bandwidth | 2000, 2200, 2400, 2600 or 2800 Hz |
-| CW receive filter | 600 to 800 Hz (200 Hz wide, centred on 700 Hz) |
+| CW receive filter | 500, 250, 100 or 50 Hz wide (at -6 dB), soft-shouldered, always centred on the CW tone |
 | CW pitch and sidetone | 600 to 800 Hz in 50 Hz steps |
 | CW keying | Gaussian shaped, about 5 ms rise and fall |
 | Digital and FT8 bandwidth | 3000 Hz |
 | SSB transmit bandwidth | 2600 Hz |
 | AM | Receive only. About 7.8 kHz channel, audio to 3 kHz, AGC that follows the carrier |
 | FM | 2.5 kHz peak deviation, 12 kHz receive channel, 300 to 3000 Hz audio with pre-emphasis and de-emphasis, noise squelch. Simplex only |
-| Spectrum display | About 14 kHz either side of the tuned frequency, with waterfall |
+| Spectrum display | About 14 kHz either side of the tuned frequency, with waterfall. Centre mode, or Fixed mode with a tuning cursor in SSB and CW |
 | CW keyer speed | 10, 15, 20, 25 or 30 WPM |
 | CW decoder range | About 8 to 34 WPM |
 | Notch filter | 300 to 2600 Hz, about 30 dB deep |
@@ -104,6 +106,8 @@ The encoder does almost everything. What it does depends on what the radio is do
 | Menu open | Selects the highlighted item | - |
 | Setting spectrum level or notch | Finishes the adjustment | - |
 | FT8 mode | Calls CQ, or answers the highlighted message | Stops the current activity, or exits FT8 |
+
+**Double press.** In CWL and CWU, two quick presses (within about a third of a second) run **CW spot**, which tunes the radio exactly onto the nearest strong CW signal (section 10.1). Because the radio waits a moment to see whether a second press is coming, a single short press in CW changes the tuning step after a short pause.
 
 ### 3.3 PTT
 
@@ -139,7 +143,7 @@ The audio output is driven by an LM4875 amplifier in bridged (BTL) mono. Both ou
 4. Your callsign is shown for two seconds.
 5. The audio is unmuted and the radio starts receiving on 7.100 MHz.
 
-The version is shown as, for example, `V10.3.240`. The last number is the measured processor clock in MHz and should always read 240.
+The version is shown as, for example, `V11.2.240`. The last number is the measured processor clock in MHz and should always read 240.
 
 ### 4.2 First power-on: entering your callsign and grid
 
@@ -161,7 +165,7 @@ The grid screen works the same way, with four cells: two letters (A to R) follow
 
 When both are accepted the radio shows SAVED with your callsign and grid, stores them, and carries on starting up.
 
-To change your callsign later, use **Callsign** in the menu (section 8.20).
+To change your callsign later, use **Callsign** in the menu (section 8.21).
 
 ### 4.3 Transmit lock-out at start-up
 
@@ -202,8 +206,9 @@ Notes:
 | STEP | The tuning step in Hz. Replaced by SWR and power on transmit |
 | Status line | Settings for the current mode (see below) |
 | JNR:n | Noise reduction level, when it is on |
-| Spectrum | About 14 kHz either side of the tuned frequency |
-| Shaded strip | Shows where the receive passband sits within the spectrum |
+| Spectrum | About 14 kHz either side of the tuned frequency. With **Fixed** selected (section 8.10) it stays still while you tune |
+| Shaded strip | Shows where the receive passband sits within the spectrum. In CW its width shows which CW filter is selected |
+| Cyan line | The tuning cursor, shown only with a Fixed spectrum. It marks the dial frequency |
 | Waterfall | History of the spectrum, newest at the top |
 
 ### 5.1 The status line
@@ -213,7 +218,7 @@ The status line changes with the mode.
 | Mode | Status line shows |
 |---|---|
 | LSB, USB | `CESSB:On` or `Off`, `Mic:100%`, `BW:2400Hz`, `NB0` to `NB5` |
-| CWL, CWU | `WPM:20 Level:MED Sidetone:700`, and a boxed `A` or `S` if a CW decoder is on |
+| CWL, CWU | `WPM:20 Lev:MD Tone:700 BW:250`: keyer speed, sidetone level (`LO`, `MD` or `HI`), CW tone and CW filter. A boxed `A` or `S` is added if a CW decoder is on |
 | DGL, DGU | `Vox:On BW:3000Hz CESSB:Off NB:Off` |
 | FM | `Dev:2.5k Mic:100% BW:12kHz SQ2`, with a `*` after the squelch level while the squelch is open |
 | AM | Nothing |
@@ -234,9 +239,13 @@ Some actions show a message in a dark red box in the middle of the screen for fi
 
 Turn the encoder to tune. Each click moves by one tuning step, and the frequency always lands on a multiple of the step. Tuning stops at the band edges.
 
+Normally the dial frequency stays in the centre of the spectrum and the spectrum moves as you tune. In SSB and CW you can choose a **Fixed** spectrum instead, where the spectrum stays still and a cursor moves across it (section 8.10).
+
 ### 6.2 Tuning step
 
 A **short press** of the button multiplies the step by ten, so it cycles through 100 Hz, 1 kHz and 10 kHz. The other steps (10 Hz, 500 Hz, 5 kHz and 100 kHz) are chosen from the **Step** menu. The radio starts with a 1 kHz step.
+
+In CWL and CWU the step changes after a short pause, because the radio first waits to see whether a double press (CW spot) is coming.
 
 ### 6.3 Bands
 
@@ -404,10 +413,23 @@ See section 14 for how these are used.
 
 | Option | Effect |
 |---|---|
-| Wind | Spectrum drawn as a line |
+| Wind | Spectrum drawn as a white line with a solid red fill under it |
 | Grass | Spectrum drawn as a filled, coloured area |
+| Fixed | The spectrum stays still and a cursor moves across it as you tune. LSB, USB, CWL and CWU only |
+| Centre | The dial frequency stays in the centre of the spectrum. This is the normal setting |
 | Set Level | Adjusts the spectrum gain for this band and saves it |
 | Adj Level | Adjusts the spectrum gain for this band temporarily |
+
+**Centre and Fixed.** In **Centre** the spectrum moves as you tune, and the dial frequency is always in the middle. The radio always starts in Centre.
+
+In **Fixed** the spectrum stays where it is and a cyan vertical line, the cursor, marks the dial frequency. Tuning moves the cursor, and the shaded passband strip moves with it.
+
+- When the cursor comes within 1.5 kHz of either edge, the spectrum moves instead, so the cursor stays just inside the edge. In USB the cursor stops 3 kHz from the right edge, and in LSB 3 kHz from the left edge, so the whole passband stays on the display.
+- The waterfall moves sideways with the spectrum, so its history stays lined up with the signals.
+- A jump of more than 20 kHz, such as a band change, puts the cursor back in the middle.
+- On transmit the spectrum is centred on the transmit frequency, as usual.
+
+Fixed works in LSB, USB, CWL and CWU only, because the AM and FM channels are too wide for it. Selecting it in another mode shows `SSB and CW only`, and it takes effect when you change to SSB or CW. Fixed is not stored, so the radio always starts in Centre. Selecting Fixed or Centre shows `Spectrum Fixed` or `Spectrum Centre` for a second.
 
 To set the level:
 
@@ -419,7 +441,9 @@ Each band has its own level. **Set Level** starts from the saved value and store
 
 If you press the PTT or a paddle while adjusting, the adjustment is cancelled and the previous level is restored.
 
-The centre of the spectrum is the dial frequency. The display is corrected for the filters in the receiver's detector, so the noise floor is level from one edge to the other.
+In Centre, the centre of the spectrum is the dial frequency in SSB, AM, FM and the digital modes. In CW the receiver is offset by the CW tone, so the station you are tuned to is a little to the left of centre in CWL and a little to the right in CWU, under the shaded strip. The display is corrected for the filters in the receiver's detector, so the noise floor is level from one edge to the other.
+
+On 10 m a small, fixed signal generated inside the radio appears near the left of the spectrum. It is removed from the spectrum and waterfall automatically. This only affects the display, not what you hear.
 
 ### 8.11 Mic Gain
 
@@ -442,7 +466,26 @@ The gain is shown on the SSB and FM status lines. Set it so that speech peaks mo
 
 The processor is a soft clipper that raises the average level of your speech. Higher levels give more punch and more distortion. When it is on, the status line shows the level in red, for example `Mic:3P`. It applies to LSB and USB transmit.
 
-### 8.13 CW Decode
+### 8.13 CW Filter
+
+| Option | Effect |
+|---|---|
+| 500 Hz | Wide, for finding signals |
+| 250 Hz | General use. Selected at switch-on |
+| 100 Hz | Narrow, for weak signals and interference |
+| 50 Hz | Very narrow |
+
+The bandwidths are measured at -6 dB. The filter is always centred on the **CW Tone**, so a station heard at your sidetone pitch is in the middle of it whichever tone you use.
+
+The filters are soft-shouldered, so they do not ring, even at 50 Hz. The narrow ones need accurate tuning: within about 25 Hz with the 100 Hz filter and about 10 Hz with the 50 Hz filter. Use **CW spot** (section 10.1) to get there quickly. The narrower filters also delay the audio slightly, by about 50 ms at 50 Hz.
+
+The CW decoders work on the filtered signal, so a narrower filter also helps them on weak signals.
+
+The selected filter is shown on the status line, for example `BW:250`, and by the width of the shaded strip on the spectrum: 9, 7, 5 or 3 pixels for 500, 250, 100 and 50 Hz. The strip is drawn wider than the true scale of the spectrum so that each filter can be seen.
+
+The CW filter is not stored. The radio always starts with the 250 Hz filter, which makes signals easy to find. Narrow it when you need to.
+
+### 8.14 CW Decode
 
 | Option | Effect |
 |---|---|
@@ -452,13 +495,13 @@ The processor is a soft clipper that raises the average level of your speech. Hi
 
 When a decoder is on in CWL or CWU, decoded text scrolls along the bottom of the screen. A `*` at the end of the line shows when the decoder hears the key down, which helps with tuning. The decoder follows sending speeds from about 8 to 34 WPM. A boxed `A` or `S` on the status line shows which decoder is running.
 
-### 8.14 CW Speed
+### 8.15 CW Speed
 
 | Option | Effect |
 |---|---|
 | 10, 15, 20, 25, 30 WPM | Sets the keyer speed for the paddles |
 
-### 8.15 CW Tone
+### 8.16 CW Tone
 
 | Option | Effect |
 |---|---|
@@ -466,9 +509,9 @@ When a decoder is on in CWL or CWU, decoded text scrolls along the bottom of the
 
 This sets two things together: the pitch of the transmit sidetone, and the pitch at which a station exactly on the displayed frequency is received. Matching a station's pitch to your sidetone puts you on its frequency.
 
-The CW receive filter is fixed at 600 to 800 Hz, so 700 Hz puts an on-frequency station in the centre of the filter. At 650 or 750 Hz it is about 1 dB down, and at 600 or 800 Hz it is at the edge of the filter and about 3 dB down.
+The CW filter is centred on the CW Tone, so an on-frequency station is in the middle of the filter at any of these pitches.
 
-### 8.16 CW Level
+### 8.17 CW Level
 
 | Option | Effect |
 |---|---|
@@ -476,7 +519,7 @@ The CW receive filter is fixed at 600 to 800 Hz, so 700 Hz puts an on-frequency 
 
 Each step is 6 dB. The setting is shown on the CW status line.
 
-### 8.17 CW Keyer
+### 8.18 CW Keyer
 
 | Option | Effect |
 |---|---|
@@ -485,7 +528,7 @@ Each step is 6 dB. The setting is shown on the CW status line.
 
 In both modes a quick tap on the other paddle during an element is remembered and sent next.
 
-### 8.18 Graph SWR
+### 8.19 Graph SWR
 
 | Option | Effect |
 |---|---|
@@ -498,7 +541,7 @@ With **No**, the display shows, for example, `SWR 1.25 PO 5.0` where the tuning 
 
 The power reading holds its peak and decays slowly, so it is easy to read on speech.
 
-### 8.19 CESSB
+### 8.20 CESSB
 
 | Option | Effect |
 |---|---|
@@ -507,7 +550,7 @@ The power reading holds its peak and decays slowly, so it is easy to read on spe
 
 CESSB limits the peaks of the transmitted envelope and then filters the result, which raises average power without splatter. It applies to LSB and USB transmit and can be used together with the microphone processor.
 
-### 8.20 Callsign
+### 8.21 Callsign
 
 | Option | Effect |
 |---|---|
@@ -518,7 +561,7 @@ To change your callsign or grid, choose **..Reboot**. The radio restarts and ask
 
 After **Clear**, FT8 mode is not available until the radio is next switched on and the details are entered again. Selecting FT8 shows `No callsign`.
 
-### 8.21 Exit
+### 8.22 Exit
 
 Closes the menu.
 
@@ -572,7 +615,19 @@ Release the PTT to return to receive. The AGC and S-meter are restored to where 
 
 Select CWL or CWU. On 40 m and 20 m, AUTO mode selects CW for you in the bottom 60 kHz of the band.
 
-The CW filter passes 600 to 800 Hz. Tune so that the station is heard at the same pitch as your sidetone (700 Hz unless you have changed **CW Tone**) and it will be on your transmit frequency. A 10 Hz or 100 Hz tuning step is best for CW.
+Tune so that the station is heard at the same pitch as your sidetone (700 Hz unless you have changed **CW Tone**) and it will be on your transmit frequency. A 10 Hz or 100 Hz tuning step is best for CW.
+
+The radio starts with the 250 Hz **CW Filter**, which makes stations easy to find. Once you are on a station you can narrow it to 100 or 50 Hz against interference (section 8.13).
+
+**CW spot.** Double-press the encoder button to tune exactly onto a station:
+
+1. Tune so that the station is within about 300 Hz of where you want it, for example under or near the shaded strip on the spectrum.
+2. Press the button twice quickly. Keep the dial still for a moment.
+3. The radio finds the strongest CW signal within 300 Hz of the dial and moves the dial onto it, to the nearest hertz. The station is then heard at your sidetone pitch, in the centre of the filter.
+
+A popup under `CW SPOT:` shows how far the dial moved, for example `+37 Hz`. If no signal stands out clearly, it shows `No signal found` and the dial is not moved. Spot listens for about a third of a second, so it works on a station that is keying. The next click of the encoder moves the dial back onto a multiple of the tuning step.
+
+The shaded strip on the spectrum shows where the CW filter is. With a Centre spectrum it sits a little to the left of centre in CWL and a little to the right in CWU. With a Fixed spectrum it is on the cursor.
 
 If there is interference on one side, switch between CWL and CWU and retune.
 
@@ -601,7 +656,7 @@ In CWL and CWU the **PTT line is a straight key input**. Connect a straight key,
 
 ### 10.5 CW decoder
 
-Turn on **CW Decode** to read CW on the screen. Try **Schmitt** first on noisy or fading signals. The decoder needs a few characters to lock on to the sending speed. Tune carefully so the `*` flashes cleanly in time with the signal.
+Turn on **CW Decode** to read CW on the screen. Try **Schmitt** first on noisy or fading signals. A narrower **CW Filter** helps the decoder on weak signals, and CW spot helps by putting the station exactly in the centre of the filter. The decoder needs a few characters to lock on to the sending speed. Tune carefully so the `*` flashes cleanly in time with the signal.
 
 ---
 
@@ -767,8 +822,8 @@ Colours in the list:
 
 | Colour | Meaning |
 |---|---|
-| White on red | A message containing your callsign |
-| White on blue | A CQ call |
+| White on red | A message containing your callsign as a whole word |
+| White on blue | A CQ call: a message that starts with the word CQ. A callsign that merely contains the letters CQ is not treated as a CQ |
 | White on black | Everything else |
 
 The radio listens for the first 12.6 seconds of each slot and then decodes, which takes a couple of seconds. Signals between 200 and 3000 Hz are decoded, up to 50 messages per slot, and the last 200 messages are kept.
@@ -893,7 +948,10 @@ The radio returns to the normal screen with the mode on AUTO. The message histor
 - **Transmit power.** Turn the encoder while transmitting to set the power level (section 9.3). A popup shows the new level. It works in SSB, CW, DGL, DGU and FM, and the level carries over to FT8.
 - **Straight key.** In CW modes the PTT line is a straight key input.
 - **Zero beat.** CW Tone sets the sidetone and the receive pitch together, so matching a station to your sidetone puts you on its frequency.
-- **Quick step change.** A short press on the button cycles the tuning step through 100 Hz, 1 kHz and 10 kHz without opening the menu.
+- **CW spot.** In CW, a double press of the button tunes exactly onto the strongest CW signal within 300 Hz.
+- **Find wide, listen narrow.** The CW filter starts at 250 Hz each time the radio is switched on. Find the station, spot it, then narrow the filter.
+- **Fixed spectrum.** In SSB and CW, Spectrum then Fixed keeps the spectrum still while a cursor moves across it. It is not stored.
+- **Quick step change.** A short press on the button cycles the tuning step through 100 Hz, 1 kHz and 10 kHz without opening the menu. In CW it acts after a short pause.
 - **Tuning snaps to the step.** After changing to a larger step, the first click of the encoder moves to the nearest multiple of that step.
 - **FT8 frequencies in AUTO.** On 3.573 and 7.074 MHz, AUTO mode selects USB instead of LSB.
 - **Band memory.** Each band returns to the frequency you last used on it during the session.
@@ -943,6 +1001,8 @@ These always start from the same state at switch-on:
 | Notch filter | Off, 1000 Hz |
 | Microphone processor | Off |
 | CW decoder | Off |
+| CW filter | 250 Hz |
+| Spectrum mode | Centre |
 | Transmit power level | 100% |
 | FT8 CQ type | CQ |
 | FT8 calibration method | Automatic |
@@ -964,6 +1024,10 @@ The audio is muted for a moment while settings are being stored.
 | `ATTENTION:` | `Notch: SSB only` | The notch was switched in a mode other than LSB or USB |
 | `ATTENTION:` | `Graph SWR` or `Numeric SWR` | The SWR display style was changed |
 | `CW KEYER:` | `Iambic A` or `Iambic B` | The keyer type was changed |
+| `CW SPOT:` | A frequency change, for example `+37 Hz` | CW spot found a signal and moved the dial by this much |
+| `CW SPOT:` | `No signal found` | CW spot found no clear signal within 300 Hz. The dial was not moved |
+| `SPECTRUM INFO:` | `Spectrum Fixed` or `Spectrum Centre` | Fixed or Centre was selected in the Spectrum menu |
+| `SPECTRUM FIXED:` | `SSB and CW only` | Fixed was selected in AM, FM or a digital mode. It takes effect when you change to LSB, USB, CWL or CWU |
 | `FT8 INFO:` | `Auto cal enabled` | Automatic FT8 calibration was selected |
 | `FT8 INFO:` | `Monitor On` or `Monitor Off` | The FT8 monitor setting was changed |
 | `FT8 INFO:` | `Calibration Reset` | The FT8 timing calibration was discarded |
@@ -1018,7 +1082,9 @@ With code 9 the screen also shows `No RAM for display`, with the free and needed
 | Paddles do nothing | The mode is not CWL or CWU |
 | Low power in every mode | The transmit power level has been turned down (section 9.3) |
 | Encoder will not tune and the menu will not open | The radio is waiting for you to finish a spectrum level or notch adjustment. Press the button |
-| CW station on frequency is a little weak | CW Tone is set to 600 or 800 Hz, at the edge of the CW filter (section 8.15) |
+| CW station fades away when a narrow CW filter is selected | The station is not exactly on frequency. Use CW spot (section 10.1), or tune with a 10 Hz step |
+| The spectrum stays still and a cyan line moves when tuning | The spectrum is set to Fixed. Choose Spectrum, Centre for the normal display (section 8.10) |
+| A short press takes a moment to change the step in CW | Normal. The radio waits to see whether a double press (CW spot) is coming |
 | FT8 will not start, `Choose Ham Band` shown | The frequency is outside the amateur bands |
 | FT8 will not call CQ or answer | Automatic calibration has not locked yet (section 14.2) |
 | No audio in FT8 mode | Monitor is off (section 14.10) |
