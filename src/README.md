@@ -113,3 +113,4 @@
  * 11.0.240 more CW bandwidths
  * 11.1.240 CW spot function
  * 11.2.240 spectrum solid fill
+ * 11.3.240 fix spectrum during CW TX
