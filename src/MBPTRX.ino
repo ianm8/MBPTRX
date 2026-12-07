@@ -1,6 +1,6 @@
 /*
  *
- * MBPTRX Version 11.2.240
+ * MBPTRX Version 11.3.240
  *
  * Copyright 2026 Ian Mitchell VK7IAN
  * Licenced under the GNU GPL Version 3
@@ -133,6 +133,7 @@
  *  11.0.240 more CW bandwidths
  *  11.1.240 CW spot function
  *  11.2.240 spectrum solid fill
+ *  11.3.240 fix spectrum during CW TX
  */
 
 //#define DEBUGGING_SKIP
@@ -188,7 +189,7 @@
 #error set SI5351_PLL_VCO_MIN to 440000000 in si5351.h
 #endif
 
-#define VERSION_STRING "  V11.2."
+#define VERSION_STRING "  V11.3."
 #define CW_TIMEOUT 800u
 #define MENU_TIMEOUT 5000u
 #define VOX_LEVEL 100u
@@ -3358,12 +3359,51 @@ struct cw_paddle_t
 static cw_paddle_t dit_paddle = {PIN_PADA,false,false,false,false,0u};
 static cw_paddle_t dah_paddle = {PIN_PADB,false,false,false,false,0u};
 
+// ---------------------------------------------------------------------------
+// CW TX display
+//
+// The display is updated every CW_DISPLAY_MS while sending, between elements
+// and between characters, so the waterfall keeps moving as it does in
+// receive. An update takes a while (the sprite push alone is about 26 ms at
+// 20 MHz SPI), so during an element or a space an update is only started if
+// it will finish before the element ends: the keying is never stretched.
+// ---------------------------------------------------------------------------
+#define CW_DISPLAY_MS 50ul
+
+static uint32_t cw_display_due = 0; // millis() when the next update is due
+static uint32_t cw_display_ms = 0;  // how long the last update took
+
+static void cw_update_display(const uint32_t level)
+{
+  const uint32_t start = time_us_32();
+  update_display(level);
+  cw_display_ms = (time_us_32()-start+999ul)/1000ul;
+  cw_display_due = millis()+CW_DISPLAY_MS;
+}
+
+// end_time: millis() when the element or space ends, 0 if not timing one
+static void cw_display(const uint32_t level,const uint32_t end_time = 0u)
+{
+  const uint32_t now = millis();
+  if (now<cw_display_due)
+  {
+    return;
+  }
+  if (end_time!=0u && now+cw_display_ms+1ul>=end_time)
+  {
+    // not enough time left
+    return;
+  }
+  cw_update_display(level);
+}
+
 static void cw_dit_delay(const uint32_t ms,const uint32_t level)
 {
   const uint32_t delay_time = millis()+ms;
-  update_display(level);
+  cw_update_display(level);
   while (delay_time>millis())
   {
+    cw_display(level,delay_time);
     // check for dah
     dit_paddle.poll();
     dah_paddle.poll();
@@ -3377,9 +3417,10 @@ static void cw_dit_delay(const uint32_t ms,const uint32_t level)
 static void cw_dah_delay(const uint32_t ms,const uint32_t level)
 {
   const uint32_t delay_time = millis()+ms;
-  update_display(level);
+  cw_update_display(level);
   while (delay_time>millis())
   {
+    cw_display(level,delay_time);
     // check for dit
     dit_paddle.poll();
     dah_paddle.poll();
@@ -3395,9 +3436,10 @@ static void cw_dah_delay(const uint32_t ms,const uint32_t level)
 static void cw_tx_delay(const uint32_t ms)
 {
   const uint32_t delay_time = millis()+ms;
-  update_display(0u);
+  cw_update_display(0u);
   while (delay_time>millis())
   {
+    cw_display(0u,delay_time);
     dit_paddle.poll();
     dah_paddle.poll();
     if (dit_paddle.closed)
@@ -3455,21 +3497,24 @@ static void process_key(void)
       digitalWrite(LED_BUILTIN,HIGH);
       radio.keydown = true;
       magnitude[512] = spectrum_display_level;
-      update_display(15u);
+      cw_update_display(15u);
       while (digitalRead(PIN_PTT)==LOW)
       {
-        update_display(15u);
+        cw_display(15u);
       }
       // indicate PTT released
       digitalWrite(LED_BUILTIN,LOW);
       radio.keydown = false;
       magnitude[512] = 0u;
-      update_display(0u);
+      cw_update_display(0u);
       cw_timeout = millis() + CW_TIMEOUT;
     }
     // keep the paddle tracking up to date
     dit_paddle.poll();
     dah_paddle.poll();
+
+    // between characters: keep the display moving
+    cw_display(0u);
 
     // if the dah paddle started TX the dah goes first
     if (!dah_first && (dit_latched || digitalRead(PIN_PADA)==LOW))
